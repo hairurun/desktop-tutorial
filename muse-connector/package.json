@@ -1,0 +1,15 @@
+{
+  "name": "muse-amazon-x-connector",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Meta Muse から Amazon と X (Twitter) を使うためのカスタムコネクタ（リモート MCP サーバー）",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,10 @@
+# ローカル実行（npm run dev）用。.dev.vars にコピーして値を入れる。.dev.vars は Git に入れない
+MCP_AUTH_TOKEN=ここに長いランダム文字列
+AMAZON_CREDENTIAL_ID=
+AMAZON_CREDENTIAL_SECRET=
+AMAZON_PARTNER_TAG=yourtag-22
+X_BEARER_TOKEN=
+X_API_KEY=
+X_API_SECRET=
+X_ACCESS_TOKEN=
+X_ACCESS_TOKEN_SECRET=

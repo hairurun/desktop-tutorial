@@ -1,0 +1,9 @@
+name = "muse-amazon-x-connector"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+# 秘密でない設定。秘密の値は `npx wrangler secret put <名前>` で登録する（README 参照）
+[vars]
+AMAZON_REGION = "FE"                    # 日本のアソシエイトは FE
+AMAZON_MARKETPLACE = "www.amazon.co.jp"
+X_ALLOW_POST = "false"                  # true にすると X への投稿ツールが有効になる
