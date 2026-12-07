@@ -36,6 +36,11 @@ video.board{filter:contrast(1.45) brightness(1.12) saturate(1.1)}
 .toast{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);background:var(--panel);
   padding:8px 16px;border-radius:20px;font-size:14px;opacity:0;transition:opacity .2s;pointer-events:none;white-space:nowrap}
 .toast.on{opacity:1}
+.ring{position:absolute;width:72px;height:72px;margin:-36px 0 0 -36px;border:2px solid var(--acc);border-radius:50%;
+  opacity:0;pointer-events:none;transition:opacity .3s}
+.ring.on{opacity:1}
+.res{position:absolute;right:10px;top:8px;font-size:12px;color:var(--dim);background:rgba(0,0,0,.45);padding:2px 8px;border-radius:8px}
+.busy .shutter i{background:var(--acc)}
 .zoom{position:absolute;left:0;right:0;bottom:12px;display:flex;justify-content:center;gap:8px}
 .zoom button{width:44px;height:44px;border-radius:50%;background:rgba(0,0,0,.5);font-size:13px}
 .zoom button[aria-pressed=true]{color:var(--acc);background:rgba(0,0,0,.75)}
@@ -70,11 +75,12 @@ video.board{filter:contrast(1.45) brightness(1.12) saturate(1.1)}
 </head>
 <body>
 <div id="app">
-  <div class="top">
+  <div class="top" style="flex-wrap:wrap">
     <button class="chip" id="bBoard" aria-pressed="false">板書補正</button>
     <button class="chip" id="bAuto" aria-pressed="true">自動保存</button>
+    <button class="chip" id="bExp" hidden>明るさ 0</button>
     <span class="sp"></span>
-    <button class="chip" id="bRes">高画質</button>
+    <button class="chip" id="bMode">無音</button>
   </div>
   <div class="stage" id="stage">
     <video id="v" playsinline muted autoplay></video>
@@ -82,6 +88,8 @@ video.board{filter:contrast(1.45) brightness(1.12) saturate(1.1)}
     <div class="zoom" id="zoom"></div>
     <div class="msg" id="msg"><div>カメラを起動しています…</div></div>
     <div class="toast" id="toast"></div>
+    <div class="ring" id="ring"></div>
+    <div class="res" id="res"></div>
   </div>
   <div class="bottom">
     <button class="thumb" id="bThumb" aria-label="撮影した写真"></button>
@@ -115,10 +123,13 @@ const $ = id => document.getElementById(id);
 const v = $('v'), msg = $('msg');
 const shots = [];          // {url, blob, name, saved}
 let stream = null, track = null, lenses = [], lensIdx = -1, current = -1;
-let board = false, auto = true, hiRes = true, wake = null;
+let board = false, auto = true, wake = null, busy = false;
+let mode = 'silent';       // silent: 映像から切り出し(無音) / photo: 写真撮影機能(高画質・音は端末次第)
+let expIdx = 0, expSteps = [0];
+const BOARD_FILTER = 'contrast(1.35) brightness(1.08) saturate(1.1)';
 
-const toast = t => { const e = $('toast'); e.textContent = t; e.classList.add('on');
-  clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove('on'), 1400); };
+const toast = (t, ms = 1400) => { const e = $('toast'); e.textContent = t; e.classList.add('on');
+  clearTimeout(toast.t); toast.t = setTimeout(() => e.classList.remove('on'), ms); };
 
 function showError(text){
   msg.innerHTML = '';
@@ -134,7 +145,8 @@ async function start(deviceId){
   if (!navigator.mediaDevices?.getUserMedia){
     showError('このブラウザではカメラを使えません。https:// のアドレスでChromeから開いてください。'); return;
   }
-  const size = hiRes ? {width:{ideal:4000},height:{ideal:3000}} : {width:{ideal:1920},height:{ideal:1440}};
+  // まず大きめを要求し、取得後に端末の上限まで引き上げる
+  const size = {width:{ideal:4096}, height:{ideal:3072}};
   const video = deviceId ? {deviceId:{exact:deviceId}, ...size} : {facingMode:{ideal:'environment'}, ...size};
   try{
     stream = await navigator.mediaDevices.getUserMedia({video, audio:false});
@@ -145,11 +157,11 @@ async function start(deviceId){
     return;
   }
   track = stream.getVideoTracks()[0];
+  await maximize();
   v.srcObject = stream;
   await v.play().catch(()=>{});
   msg.style.display = 'none';
   $('bShot').disabled = false;
-  // 背面レンズ一覧(許可後でないと名前が取れない)
   try{
     const all = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
     const back = all.filter(d => /back|rear|背面|environment/i.test(d.label));
@@ -159,20 +171,57 @@ async function start(deviceId){
     $('bLens').style.visibility = lenses.length > 1 ? 'visible' : 'hidden';
   }catch(e){}
   setupTrack();
+  showRes();
   keepAwake();
 }
 
-function setupTrack(){
+async function maximize(){
+  const c = track.getCapabilities ? track.getCapabilities() : {};
+  if (!c.width?.max || !c.height?.max) return;
+  // 4:3(センサー全体)で一番大きい解像度を試し、だめなら幅最大
+  const tries = [
+    {width:{exact:c.width.max}, height:{exact:Math.min(c.height.max, Math.round(c.width.max * 3 / 4))}},
+    {width:{ideal:c.width.max}, height:{ideal:c.height.max}},
+  ];
+  for (const t of tries){ try{ await track.applyConstraints({...t, frameRate:{ideal:30}}); return; }catch(e){} }
+}
+
+function showRes(){
+  const s = track.getSettings();
+  const mp = s.width && s.height ? (s.width * s.height / 1e6).toFixed(1) : '?';
+  $('res').textContent = mode === 'photo' && photoMax ? `写真 ${photoMax}` : `${s.width}×${s.height}(${mp}MP)`;
+}
+
+let imageCapture = null, photoMax = '';
+async function setupTrack(){
   const z = $('zoom'); z.innerHTML = '';
   const caps = track.getCapabilities ? track.getCapabilities() : {};
   if (caps.focusMode?.includes('continuous')) track.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{});
+  // 明るさ(露出補正)
+  if (caps.exposureCompensation){
+    const {min, max} = caps.exposureCompensation;
+    expSteps = [0, -0.7, -1.3, 0.7, 1.3].filter(x => x >= min && x <= max);
+    expIdx = 0; $('bExp').hidden = expSteps.length < 2; $('bExp').textContent = '明るさ 0';
+  } else $('bExp').hidden = true;
+  // 写真撮影機能
+  imageCapture = null; photoMax = '';
+  if ('ImageCapture' in window){
+    try{
+      imageCapture = new ImageCapture(track);
+      const pc = await imageCapture.getPhotoCapabilities();
+      if (pc.imageWidth?.max) photoMax = `${pc.imageWidth.max}×${pc.imageHeight.max}`;
+      imageCapture.max = {w:pc.imageWidth?.max, h:pc.imageHeight?.max};
+    }catch(e){ imageCapture = null; }
+  }
+  $('bMode').style.display = imageCapture ? '' : 'none';
   if (!caps.zoom) return;
   const steps = [1,2,4].filter(x => x >= caps.zoom.min && x <= caps.zoom.max);
   if (steps.length < 2) return;
   for (const s of steps){
     const b = document.createElement('button');
     b.textContent = s + '×'; b.setAttribute('aria-pressed', s === 1);
-    b.onclick = () => {
+    b.onclick = e => {
+      e.stopPropagation();
       track.applyConstraints({advanced:[{zoom:s}]}).catch(()=>{});
       z.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b));
     };
@@ -189,24 +238,103 @@ function stamp(){
   return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}_${String(d.getMilliseconds()).padStart(3,'0')}`;
 }
 
-// 映像の1コマをそのまま画像にする。カメラの撮影機能を使わないので音は鳴らない
-function shoot(){
+// 次の新しいコマを待つ
+const nextFrame = () => new Promise(r => v.requestVideoFrameCallback ? v.requestVideoFrameCallback(() => r()) : setTimeout(r, 34));
+
+// ピントの合い具合(縮小画像の輪郭の強さ)
+const probe = document.createElement('canvas'); probe.width = 320; probe.height = 240;
+const pctx = probe.getContext('2d', {willReadFrequently:true});
+function sharpness(){
+  pctx.drawImage(v, 0, 0, 320, 240);
+  const d = pctx.getImageData(0, 0, 320, 240).data;
+  const g = new Float32Array(320 * 240);
+  for (let i = 0, j = 0; i < d.length; i += 4, j++) g[j] = d[i] * .3 + d[i+1] * .59 + d[i+2] * .11;
+  let sum = 0;
+  for (let y = 1; y < 239; y++) for (let x = 1; x < 319; x++){
+    const i = y * 320 + x;
+    const l = 4 * g[i] - g[i-1] - g[i+1] - g[i-320] - g[i+320];
+    sum += l * l;
+  }
+  return sum;
+}
+
+// 文字をくっきりさせる(アンシャープマスク)
+function sharpen(c, amount){
+  const w = c.width, h = c.height;
+  const b = document.createElement('canvas'); b.width = w; b.height = h;
+  const bx = b.getContext('2d'); bx.filter = `blur(${Math.max(1, w / 2000).toFixed(1)}px)`; bx.drawImage(c, 0, 0);
+  const cx = c.getContext('2d');
+  const o = cx.getImageData(0, 0, w, h), bl = bx.getImageData(0, 0, w, h).data, d = o.data;
+  for (let i = 0; i < d.length; i += 4){
+    d[i]   = d[i]   + amount * (d[i]   - bl[i]);
+    d[i+1] = d[i+1] + amount * (d[i+1] - bl[i+1]);
+    d[i+2] = d[i+2] + amount * (d[i+2] - bl[i+2]);
+  }
+  cx.putImageData(o, 0, 0);
+}
+
+// 無音: 約0.4秒の間の数コマから一番ブレていないコマを選ぶ
+async function grabBest(){
   const w = v.videoWidth, h = v.videoHeight;
-  if (!w) return;
   const c = document.createElement('canvas'); c.width = w; c.height = h;
   const ctx = c.getContext('2d');
-  if (board) ctx.filter = 'contrast(1.45) brightness(1.12) saturate(1.1)';
-  ctx.drawImage(v, 0, 0, w, h);
+  let best = -1;
+  for (let n = 0; n < 6; n++){
+    await nextFrame();
+    const s = sharpness();
+    if (s > best){ best = s; ctx.drawImage(v, 0, 0, w, h); }
+  }
+  return c;
+}
+
+async function grabPhoto(){
+  const opt = {};
+  if (imageCapture.max?.w){ opt.imageWidth = imageCapture.max.w; opt.imageHeight = imageCapture.max.h; }
+  try{ opt.fillLightMode = 'off'; return await imageCapture.takePhoto(opt); }
+  catch(e){ delete opt.fillLightMode; return await imageCapture.takePhoto(opt); }
+}
+
+async function toCanvas(blob){
+  const bmp = await createImageBitmap(blob);
+  const c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+  c.getContext('2d').drawImage(bmp, 0, 0); bmp.close?.();
+  return c;
+}
+
+async function shoot(){
+  if (busy || !v.videoWidth) return;
+  busy = true; document.body.classList.add('busy');
   const f = $('flash'); f.classList.remove('on'); void f.offsetWidth; f.classList.add('on');
   if (navigator.vibrate) navigator.vibrate(15);
-  c.toBlob(blob => {
-    if (!blob) { toast('撮影に失敗しました'); return; }
+  try{
+    let c, blob;
+    if (mode === 'photo' && imageCapture){
+      blob = await grabPhoto();
+      if (board) c = await toCanvas(blob);
+    } else {
+      toast('そのまま動かさないで…', 600);
+      c = await grabBest();
+    }
+    if (c){
+      if (board){
+        const t = document.createElement('canvas'); t.width = c.width; t.height = c.height;
+        const tx = t.getContext('2d'); tx.filter = BOARD_FILTER; tx.drawImage(c, 0, 0); c = t;
+        sharpen(c, 0.8);
+      } else if (mode === 'silent') sharpen(c, 0.35);
+      blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.95));
+    }
+    if (!blob) throw new Error('empty');
     const s = {blob, url:URL.createObjectURL(blob), name:'silentcam_' + stamp() + '.jpg', saved:false};
     shots.push(s);
     if (auto) save(s);
     renderThumb();
     toast(auto ? '保存しました' : '撮影しました(未保存)');
-  }, 'image/jpeg', 0.92);
+  }catch(e){
+    toast('撮影に失敗しました(' + (e.name || e.message) + ')', 2500);
+    if (mode === 'photo' && track.readyState === 'ended') start(lenses[lensIdx]?.deviceId);
+  }finally{
+    busy = false; document.body.classList.remove('busy');
+  }
 }
 
 function save(s){
@@ -243,15 +371,42 @@ function renderGrid(){
 
 function openView(i){ current = i; $('viewImg').src = shots[i].url; $('vSave').textContent = shots[i].saved ? '再保存' : '保存'; $('view').classList.add('on'); }
 
+// タップした所にピントと明るさを合わせる
+$('stage').addEventListener('click', e => {
+  if (!track || e.target.closest('button')) return;
+  const r = v.getBoundingClientRect(), vw = v.videoWidth, vh = v.videoHeight;
+  const sc = Math.min(r.width / vw, r.height / vh), dw = vw * sc, dh = vh * sc;
+  const x = (e.clientX - r.left - (r.width - dw) / 2) / dw, y = (e.clientY - r.top - (r.height - dh) / 2) / dh;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return;
+  const ring = $('ring'), sr = $('stage').getBoundingClientRect();
+  ring.style.left = (e.clientX - sr.left) + 'px'; ring.style.top = (e.clientY - sr.top) + 'px';
+  ring.classList.add('on'); clearTimeout(ring.t); ring.t = setTimeout(() => ring.classList.remove('on'), 1200);
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  const adv = {pointsOfInterest:[{x, y}]};
+  if (caps.focusMode?.includes('single-shot')) adv.focusMode = 'single-shot';
+  track.applyConstraints({advanced:[adv]}).catch(() => {});
+});
+
 const toggle = (btn, val) => btn.setAttribute('aria-pressed', val);
 $('bShot').onclick = shoot;
 $('bBoard').onclick = () => { board = !board; toggle($('bBoard'), board); v.classList.toggle('board', board); };
 $('bAuto').onclick = () => { auto = !auto; toggle($('bAuto'), auto); toast(auto ? '撮影ごとに保存します' : '保存は一覧から行います'); };
-$('bRes').onclick = () => { hiRes = !hiRes; $('bRes').textContent = hiRes ? '高画質' : '標準画質'; start(lenses[lensIdx]?.deviceId); };
+$('bExp').onclick = () => {
+  expIdx = (expIdx + 1) % expSteps.length; const ev = expSteps[expIdx];
+  $('bExp').textContent = '明るさ ' + (ev > 0 ? '+' : '') + ev;
+  track.applyConstraints({advanced:[{exposureMode:'continuous', exposureCompensation:ev}]}).catch(() => toast('明るさを変えられませんでした'));
+};
+$('bMode').onclick = () => {
+  mode = mode === 'silent' ? 'photo' : 'silent';
+  $('bMode').textContent = mode === 'silent' ? '無音' : '写真モード';
+  toggle($('bMode'), mode === 'photo');
+  toast(mode === 'photo' ? '写真モード: 高画質。音が鳴らないか必ず先に試してください' : '無音モード', 2600);
+  showRes();
+};
 $('bLens').onclick = () => { if (lenses.length < 2) return; lensIdx = (lensIdx + 1) % lenses.length; start(lenses[lensIdx].deviceId); toast('レンズ ' + (lensIdx + 1) + '/' + lenses.length); };
 $('bThumb').onclick = () => { renderGrid(); $('sheet').classList.add('on'); };
 $('bClose').onclick = () => $('sheet').classList.remove('on');
-$('bSaveAll').onclick = () => { shots.filter(s => !s.saved).forEach((s, i) => setTimeout(() => { save(s); if (i === 0) renderGrid(); }, i * 300)); setTimeout(renderGrid, shots.length * 300 + 100); };
+$('bSaveAll').onclick = () => { const list = shots.filter(s => !s.saved); list.forEach((s, i) => setTimeout(() => save(s), i * 300)); setTimeout(renderGrid, list.length * 300 + 100); };
 $('vBack').onclick = () => { $('view').classList.remove('on'); renderGrid(); };
 $('vSave').onclick = () => { save(shots[current]); toast('保存しました'); $('vSave').textContent = '再保存'; };
 $('vDel').onclick = () => {
@@ -262,7 +417,6 @@ $('vDel').onclick = () => {
   $('view').classList.remove('on'); renderGrid(); renderThumb();
 };
 
-// 画面を消して戻ってきたらカメラを再開
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && (!track || track.readyState === 'ended')) start(lenses[lensIdx]?.deviceId);
   if (document.visibilityState === 'visible') keepAwake();
